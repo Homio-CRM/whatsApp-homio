@@ -27,3 +27,12 @@ yarn-error.log*
 next-env.d.ts
 # Supabase CLI (cache local, nao versionar)
 supabase/.temp/
+
+# CLI do Supabase (estado local do link)
+supabase/**/.temp/
+
+# lista de instancias com numero de cliente
+scripts/evo-instances.tsv
+
+# trava do Deno gerada ao checar as Edge Functions
+/deno.lock
