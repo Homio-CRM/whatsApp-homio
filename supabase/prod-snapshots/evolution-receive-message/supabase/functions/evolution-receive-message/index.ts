@@ -4,8 +4,9 @@ import { getSupabase, type SupabaseClient } from "../_shared/supabase.ts";
 import { getGHLToken, GHL_BASE, GHL_VERSION_V1, GHL_VERSION_V2 } from "../_shared/ghl-auth.ts";
 import { resolvePhoneFromData, normalizePhone, getOnlyNumbers, isGroupLikeId, groupJidCandidates, samePhone, phoneKeys } from "../_shared/phone.ts";
 import { detectMedia, unwrapMessage, extractMessageText, base64ToUint8Array, renderMessage, renderQuote, snippet, DELIMITADOR } from "../_shared/media.ts";
-import { getMediaBase64, getEvolutionName, getEvolutionContactName, fetchInstanceInfo, evolutionFindGroup, EVOLUTION_API_URL, EVOLUTION_API_KEY } from "../_shared/evolution-api.ts";
+import { getMediaBase64, getEvolutionName, getEvolutionContactName, getGroupParticipants, fetchInstanceInfo, evolutionFindGroup, EVOLUTION_API_URL, EVOLUTION_API_KEY } from "../_shared/evolution-api.ts";
 import { typedChoice, voteValue, ensureMenuField, setMenuField, MENU_TYPED_WINDOW_MS, type PollOption } from "../_shared/menu-poll.ts";
+import { decryptEditedMessage } from "../_shared/edit-decrypt.ts";
 
 const GEMINI_API_KEY = Deno.env.get('GEMINI_API_KEY') ?? '';
 // 2026-09-24: a GEMINI_API_KEY (paga, saldo prepay) esta sem credito desde 09/09 e
@@ -672,17 +673,103 @@ async function resolveGroupSenderName(instanceName: string, pushName: string, pa
   return 'Desconhecido';
 }
 
-async function resolveMentions(instanceName: string, text: string): Promise<string> {
+// Edicao de mensagem (2026-12-01): o texto novo vem cifrado e a chave sai do messageSecret da mensagem
+// ORIGINAL, que esta no webhook_events dela (ver _shared/edit-decrypt.ts). O WhatsApp so deixa editar
+// por ~15 min; a janela de 2 dias cobre atraso de entrega. Para na primeira linha que tem o segredo.
+async function findMessageSecret(supabase: SupabaseClient, instanceName: string, targetId: string): Promise<unknown> {
+  try {
+    const { data, error } = await supabase.from('webhook_events').select('secret:payload->data->message->messageContextInfo->messageSecret')
+      .eq('instance_name', instanceName).eq('event_type', 'messages.upsert')
+      .gt('received_at', new Date(Date.now() - 2 * 86400_000).toISOString())
+      .eq('payload->data->key->>id', targetId)
+      .not('payload->data->message->messageContextInfo->messageSecret', 'is', null)
+      .order('id', { ascending: false }).limit(1);
+    if (error) { console.warn('[edit] busca do segredo falhou:', error.message); return null; }
+    return (data?.[0] as any)?.secret ?? null;
+  } catch (e: any) { console.warn('[edit] findMessageSecret:', e?.message ?? e); return null; }
+}
+
+// Em 1:1 a Evolution troca o LID do contato pelo telefone, e a chave da edicao pede o LID. O cadastro
+// de contatos dela guarda o LID numa linha separada, sem ligacao com a do telefone: a ponte e o pushName.
+// Nome repetido nao e risco: quem decide e a decifragem, que so abre com o LID certo.
+async function lidsByPushName(instanceName: string, pushName: string): Promise<string[]> {
+  if (!pushName) return [];
+  try {
+    const res = await fetch(`${EVOLUTION_API_URL}/chat/findContacts/${instanceName}`, { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: EVOLUTION_API_KEY }, body: JSON.stringify({ where: { pushName } }) });
+    if (!res.ok) return [];
+    const d = await res.json();
+    return (Array.isArray(d) ? d : []).filter((c: any) => c?.pushName === pushName && typeof c?.remoteJid === 'string' && c.remoteJid.endsWith('@lid')).map((c: any) => c.remoteJid).slice(0, 5);
+  } catch (e: any) { console.warn('[edit] lidsByPushName:', e?.message ?? e); return []; }
+}
+
+// Todos os contatos da instancia cadastrados pelo LID (a Evolution so filtra por remoteJid exato, entao
+// vem a lista inteira e o filtro e aqui). Erro ou resposta lenta devolve lista vazia: a edicao sai com o aviso.
+async function allLidContacts(instanceName: string): Promise<string[]> {
+  try {
+    const res = await fetch(`${EVOLUTION_API_URL}/chat/findContacts/${instanceName}`, { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: EVOLUTION_API_KEY }, body: JSON.stringify({ where: {} }), signal: AbortSignal.timeout(15000) });
+    if (!res.ok) { console.warn(`[edit] findContacts (todos) ${res.status}`); return []; }
+    const d = await res.json();
+    const out: string[] = [];
+    for (const c of (Array.isArray(d) ? d : [])) { const j = c?.remoteJid; if (typeof j === 'string' && j.endsWith('@lid')) out.push(j); }
+    return out;
+  } catch (e: any) { console.warn('[edit] allLidContacts:', e?.message ?? e); return []; }
+}
+
+// Texto novo de uma edicao cifrada, ou null quando nao da pra abrir (ai o marcador avisa).
+async function decryptEdit(supabase: SupabaseClient, instanceName: string, message: any, args: { isGroup: boolean; fromMe: boolean; pushName: string; candidates: Array<string | null | undefined> }): Promise<string | null> {
+  try {
+    const sem = message?.secretEncryptedMessage;
+    const targetId = sem?.targetMessageKey?.id;
+    if (!sem || !targetId) return null;
+    const secret = message?.messageContextInfo?.messageSecret ?? await findMessageSecret(supabase, instanceName, targetId);
+    let res = await decryptEditedMessage(sem, secret, args.candidates);
+    const faltaLid = () => !res.ok && (res.reason === 'nenhum_abriu' || res.reason === 'sem_candidato') && !args.isGroup && !args.fromMe;
+    if (faltaLid()) {
+      const lids = await lidsByPushName(instanceName, args.pushName);
+      if (lids.length) res = await decryptEditedMessage(sem, secret, lids);
+    }
+    // O nome so resolve ~28% (a linha do LID costuma ter pushName vazio ou outro). Tentar TODOS os contatos
+    // @lid da instancia abriu 140 de 140 nas 21 instancias medidas em 2026-12-01 (lista de 0,2 a 7 MB,
+    // 1 a 3 s; milhares de tentativas custam centesimos de segundo). So roda em edicao 1:1 de contato.
+    if (faltaLid()) {
+      const todos = await allLidContacts(instanceName);
+      if (todos.length) res = await decryptEditedMessage(sem, secret, todos);
+      console.log(`[edit] tentou ${todos.length} contatos @lid da instancia`);
+    }
+    const onde = `${args.isGroup ? 'grupo' : '1:1'}${args.fromMe ? '/fromMe' : ''}`;
+    if (!res.ok) { console.log(`[edit] nao abriu (${onde}): ${res.reason}`); return null; }
+    console.log(`[edit] abriu (${onde}), ${res.content.text.length} chars`);
+    return res.content.text || null;
+  } catch (e: any) { console.warn('[edit] decryptEdit:', e?.message ?? e); return null; }
+}
+
+// groupJid + supabase (2026-12-01): mencao em grupo vem como @<LID>, e a Evolution quase nunca tem
+// contato cadastrado pelo LID. A ultima mensagem dessa pessoa no mesmo grupo tem o pushName.
+async function resolveMentions(instanceName: string, text: string, supabase?: SupabaseClient, groupJid?: string | null): Promise<string> {
   const mentionPattern = /@(\d{10,})/g;
   const matches = [...text.matchAll(mentionPattern)];
   if (matches.length === 0) return text;
   console.log(`[mentions] Found ${matches.length} mention(s) to resolve`);
+  // Uma consulta de participantes por mensagem, e so se alguma mencao precisar dela.
+  let participantes: Promise<Array<{ id?: string; phoneNumber?: string; name?: string }>> | null = null;
   const replacements = await Promise.all(matches.map(async (match) => {
     const lid = match[1];
     const name = await getEvolutionContactName(instanceName, `${lid}@lid`);
     if (name) { console.log(`[mentions] @${lid} -> @${name}`); return { original: match[0], replacement: `@${name}` }; }
     const phoneName = await getEvolutionContactName(instanceName, `${lid}@s.whatsapp.net`);
     if (phoneName) { console.log(`[mentions] @${lid} -> @${phoneName} (via phone)`); return { original: match[0], replacement: `@${phoneName}` }; }
+    if (groupJid) {
+      // LID -> telefone pelos participantes do grupo; o contato da Evolution esta cadastrado pelo telefone.
+      participantes ??= getGroupParticipants(instanceName, groupJid);
+      const p = (await participantes).find((x) => typeof x?.id === 'string' && x.id.split('@')[0] === lid);
+      const tel = typeof p?.phoneNumber === 'string' && p.phoneNumber.endsWith('@s.whatsapp.net') ? p.phoneNumber : '';
+      const nomeTel = (tel ? await getEvolutionContactName(instanceName, tel) : '') || (p?.name || '').trim();
+      if (nomeTel) { console.log(`[mentions] @${lid} -> @${nomeTel} (participante do grupo)`); return { original: match[0], replacement: `@${nomeTel}` }; }
+    }
+    if (supabase && groupJid) {
+      const doGrupo = await lookupPushName(supabase, instanceName, groupJid, [`${lid}@lid`, `${lid}@s.whatsapp.net`]);
+      if (doGrupo) { console.log(`[mentions] @${lid} -> @${doGrupo} (pushName no grupo)`); return { original: match[0], replacement: `@${doGrupo}` }; }
+    }
     console.log(`[mentions] @${lid} -> could not resolve, keeping as-is`);
     return null;
   }));
@@ -1163,7 +1250,7 @@ async function handleMessagesUpsert(supabase: SupabaseClient, instanceName: stri
       messageText = rendered.text;
       preview = rendered.label || null;
       if (!media.hasMedia) menuTyped = rendered.text;
-      if (messageText && /@\d{10,}/.test(messageText)) messageText = await resolveMentions(instanceName, messageText);
+      if (messageText && /@\d{10,}/.test(messageText)) messageText = await resolveMentions(instanceName, messageText, supabase, phoneInfo.isGroup ? remoteJid : null);
       const quote = renderQuote(data?.contextInfo?.quotedMessage);
       if (quote) messageText = messageText ? `${quote}\n${DELIMITADOR}\n${messageText}` : quote;
     } else if (rendered.kind === 'reaction') {
@@ -1177,9 +1264,21 @@ async function handleMessagesUpsert(supabase: SupabaseClient, instanceName: stri
       preview = messageText;
     } else if (rendered.kind === 'edit') {
       const orig = await quoteOriginal(supabase, token, rendered.targetId, conversation?.id ?? null);
+      // 2026-12-01: o marcador citava so a ORIGINAL e o texto novo nao existia em lugar nenhum da conversa.
+      let novo = rendered.newText;
+      if (!novo && message?.secretEncryptedMessage) {
+        novo = await decryptEdit(supabase, instanceName, message, {
+          isGroup: phoneInfo.isGroup, fromMe: keyFromMe, pushName,
+          candidates: phoneInfo.isGroup
+            ? [participantJid, key?.participantAlt, data?.participantAlt]
+            : [conversation?.whatsapp_lid ? `${conversation.whatsapp_lid}@lid` : null, phoneInfo.whatsappLid ? `${phoneInfo.whatsappLid}@lid` : null, remoteJid, key?.remoteJidAlt, keyFromMe ? instanceOwnerJid : null],
+        });
+      }
+      if (novo && /@\d{10,}/.test(novo)) novo = await resolveMentions(instanceName, novo, supabase, phoneInfo.isGroup ? remoteJid : null);
       messageText = `✏️ Editou a mensagem:\n"${orig.text}"`;
-      if (rendered.newText) messageText += `\n${DELIMITADOR}\n${rendered.newText}`;
-      preview = rendered.newText ? snippet(rendered.newText) : messageText;
+      if (novo) messageText += `\n${DELIMITADOR}\n${novo}`;
+      else messageText += `\n(o texto novo não chegou aqui, veja no WhatsApp)`;
+      preview = novo ? snippet(novo) : messageText;
     } else if (rendered.kind === 'revoke') {
       const orig = await quoteOriginal(supabase, token, rendered.targetId, conversation?.id ?? null);
       messageText = `🚫 Apagou a mensagem:\n"${orig.text}"`;

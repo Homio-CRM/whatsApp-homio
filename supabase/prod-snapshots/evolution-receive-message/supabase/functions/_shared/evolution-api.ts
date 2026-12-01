@@ -60,6 +60,18 @@ export async function getEvolutionContactName(instanceName: string, jid: string)
   return '';
 }
 
+// Participantes de um grupo: [{ id: '<lid>@lid', phoneNumber: '<ddi+numero>@s.whatsapp.net', name, admin }].
+// E a ponte LID -> telefone pra trocar a mencao "@<LID>" pelo nome (2026-12-01). Erro devolve lista vazia.
+export async function getGroupParticipants(instanceName: string, groupJid: string): Promise<Array<{ id?: string; phoneNumber?: string; name?: string }>> {
+  try {
+    const res = await fetch(`${EVOLUTION_API_URL}/group/participants/${instanceName}?groupJid=${encodeURIComponent(groupJid)}`, { headers: { apikey: EVOLUTION_API_KEY } });
+    if (!res.ok) { console.warn(`[evo] group/participants ${res.status} for ${groupJid}`); return []; }
+    const d = await res.json();
+    const lista = Array.isArray(d) ? d : d?.participants;
+    return Array.isArray(lista) ? lista : [];
+  } catch (e: any) { console.error('[evo] group/participants error:', e.message); return []; }
+}
+
 export async function fetchInstanceInfo(instanceName: string): Promise<any | null> {
   try {
     const res = await fetch(`${EVOLUTION_API_URL}/instance/fetchInstances?instanceName=${encodeURIComponent(instanceName)}`, { headers: { apikey: EVOLUTION_API_KEY } });
